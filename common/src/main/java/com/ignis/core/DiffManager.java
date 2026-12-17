@@ -2,254 +2,151 @@ package com.ignis.core;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 
 public class DiffManager {
 
-    // Each .mca file is named r.X.Z.mca and covers blocks X*512 to X*512+511
-    // This converts that to a readable coordinate range for the player
+    private record Changes(List<String> added, List<String> removed, List<String> modified, int unchanged) {
+        int total() {
+            return added.size() + removed.size() + modified.size();
+        }
+    }
+
+    /** Compares two commits' snapshots. */
+    public Result diff(String worldPath, String idA, String labelA, String idB, String labelB) {
+        IgnisRepo repo = new IgnisRepo(worldPath);
+        File a = new File(repo.snapshotDir(idA), "region");
+        File b = new File(repo.snapshotDir(idB), "region");
+        if (!a.isDirectory()) {
+            return Result.failure("The snapshot for " + labelA + " is missing, so it can't be compared.");
+        }
+        if (!b.isDirectory()) {
+            return Result.failure("The snapshot for " + labelB + " is missing, so it can't be compared.");
+        }
+        return Result.success(render(labelA, labelB, compare(a, b)));
+    }
+
+    /** Compares a commit's snapshot with the world as it is on disk right now. */
+    public Result diffWithCurrent(String worldPath, String id, String label) {
+        IgnisRepo repo = new IgnisRepo(worldPath);
+        File snap = new File(repo.snapshotDir(id), "region");
+        File live = new File(worldPath, "region");
+        if (!snap.isDirectory()) {
+            return Result.failure("The snapshot for " + label + " is missing, so it can't be compared.");
+        }
+        if (!live.isDirectory()) {
+            return Result.failure("The world's region folder was not found.");
+        }
+        return Result.success(render(label, "current world", compare(snap, live)));
+    }
+
+    /** Number of region files that differ from the world right now, or -1 if it can't be checked. */
+    public int countChangesWithCurrent(String worldPath, String id) {
+        IgnisRepo repo = new IgnisRepo(worldPath);
+        File snap = new File(repo.snapshotDir(id), "region");
+        File live = new File(worldPath, "region");
+        if (!snap.isDirectory() || !live.isDirectory()) return -1;
+        return compare(snap, live).total();
+    }
+
+    private Changes compare(File dirA, File dirB) {
+        Map<String, File> a = regionFiles(dirA);
+        Map<String, File> b = regionFiles(dirB);
+        Set<String> names = new LinkedHashSet<>();
+        names.addAll(a.keySet());
+        names.addAll(b.keySet());
+
+        List<String> added = new ArrayList<>();
+        List<String> removed = new ArrayList<>();
+        List<String> modified = new ArrayList<>();
+        int unchanged = 0;
+        for (String name : names) {
+            File fa = a.get(name);
+            File fb = b.get(name);
+            if (fa != null && fb != null) {
+                if (sameContent(fa, fb)) unchanged++;
+                else modified.add(name);
+            } else if (fa != null) {
+                removed.add(name);
+            } else {
+                added.add(name);
+            }
+        }
+        return new Changes(added, removed, modified, unchanged);
+    }
+
+    private Map<String, File> regionFiles(File dir) {
+        Map<String, File> map = new TreeMap<>();
+        File[] files = dir.listFiles(f -> f.isFile() && f.getName().endsWith(".mca"));
+        if (files != null) {
+            for (File f : files) map.put(f.getName(), f);
+        }
+        return map;
+    }
+
+    /** Different size means different; same size is settled by comparing hashes. */
+    private boolean sameContent(File a, File b) {
+        if (a.length() != b.length()) return false;
+        String ha = hash(a);
+        return ha != null && ha.equals(hash(b));
+    }
+
+    private String hash(File file) {
+        try (InputStream in = Files.newInputStream(file.toPath())) {
+            MessageDigest md = MessageDigest.getInstance("MD5");
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+            StringBuilder sb = new StringBuilder();
+            for (byte x : md.digest()) sb.append(String.format("%02x", x));
+            return sb.toString();
+        } catch (IOException | NoSuchAlgorithmException e) {
+            return null;
+        }
+    }
+
+    /** r.X.Z.mca covers 512x512 blocks starting at X*512, Z*512. */
     private String regionToCoords(String fileName) {
-        // fileName like "r.0.-1.mca"
         try {
-            String stripped = fileName.replace("r.", "").replace(".mca", "");
-            String[] parts = stripped.split("\\.");
-            if (parts.length < 2) return fileName;
+            String[] parts = fileName.replace("r.", "").replace(".mca", "").split("\\.");
             int rx = Integer.parseInt(parts[0]);
             int rz = Integer.parseInt(parts[1]);
-            int x1 = rx * 512;
-            int z1 = rz * 512;
-            int x2 = x1 + 511;
-            int z2 = z1 + 511;
-            return String.format("x[%d to %d] z[%d to %d]", x1, x2, z1, z2);
-        } catch (Exception e) {
+            return String.format("x[%d to %d] z[%d to %d]", rx * 512, rx * 512 + 511, rz * 512, rz * 512 + 511);
+        } catch (RuntimeException e) {
             return fileName;
         }
     }
 
-    private String hashFile(File file) {
-        try {
-            byte[] bytes = Files.readAllBytes(file.toPath());
-            MessageDigest digest = MessageDigest.getInstance("MD5");
-            byte[] hash = digest.digest(bytes);
-            StringBuilder sb = new StringBuilder();
-            for (byte b : hash) {
-                sb.append(String.format("%02x", b));
-            }
-            return sb.toString();
-        } catch (IOException | NoSuchAlgorithmException e) {
-            // Fallback: use file size as a cheap proxy
-            return String.valueOf(file.length());
-        }
-    }
-
-    public String diff(String worldPath, String commitIdA, String commitIdB) {
-        File worldDir = new File(worldPath);
-        File ignisDir = new File(worldDir, ".ignis");
-        File snapshotsDir = new File(ignisDir, "snapshots");
-
-        File snapA = new File(snapshotsDir, commitIdA + "/region");
-        File snapB = new File(snapshotsDir, commitIdB + "/region");
-
-        // Validate both snapshots exist
-        if (!snapA.exists()) {
-            return "Error: snapshot for commit \"" + commitIdA + "\" does not exist.";
-        }
-        if (!snapB.exists()) {
-            return "Error: snapshot for commit \"" + commitIdB + "\" does not exist.";
-        }
-
-        File[] filesA = snapA.listFiles();
-        File[] filesB = snapB.listFiles();
-
-        if (filesA == null) filesA = new File[0];
-        if (filesB == null) filesB = new File[0];
-
-        // Build maps: filename -> hash
-        Map<String, String> mapA = new LinkedHashMap<>();
-        for (File f : filesA) {
-            if (f.getName().endsWith(".mca")) {
-                mapA.put(f.getName(), hashFile(f));
-            }
-        }
-
-        Map<String, String> mapB = new LinkedHashMap<>();
-        for (File f : filesB) {
-            if (f.getName().endsWith(".mca")) {
-                mapB.put(f.getName(), hashFile(f));
-            }
-        }
-
-        // Categorise
-        List<String> added    = new ArrayList<>(); // in B, not in A
-        List<String> removed  = new ArrayList<>(); // in A, not in B
-        List<String> modified = new ArrayList<>(); // in both, different hash
-        List<String> unchanged = new ArrayList<>();// in both, same hash
-
-        Set<String> allNames = new LinkedHashSet<>();
-        allNames.addAll(mapA.keySet());
-        allNames.addAll(mapB.keySet());
-
-        for (String name : allNames) {
-            boolean inA = mapA.containsKey(name);
-            boolean inB = mapB.containsKey(name);
-            if (inA && inB) {
-                if (mapA.get(name).equals(mapB.get(name))) {
-                    unchanged.add(name);
-                } else {
-                    modified.add(name);
-                }
-            } else if (inA) {
-                removed.add(name);
-            } else {
-                added.add(name);
-            }
-        }
-
-        // Build output
+    private String render(String from, String to, Changes c) {
         StringBuilder sb = new StringBuilder();
-        sb.append("Ignis Diff: ").append(commitIdA).append(" -> ").append(commitIdB).append("\n");
+        sb.append("Ignis Diff: ").append(from).append(" -> ").append(to).append("\n");
         sb.append("-------------------------------------------\n");
-
-        if (added.isEmpty() && removed.isEmpty() && modified.isEmpty()) {
-            sb.append("No changes detected between these commits.\n");
+        if (c.total() == 0) {
+            sb.append("No changes detected.\n");
             return sb.toString();
         }
-
-        if (!modified.isEmpty()) {
-            sb.append("Modified regions (").append(modified.size()).append("):\n");
-            for (String name : modified) {
-                sb.append("  ~ ").append(name)
-                        .append("  ").append(regionToCoords(name)).append("\n");
-            }
-        }
-
-        if (!added.isEmpty()) {
-            sb.append("Added regions (").append(added.size()).append("):\n");
-            for (String name : added) {
-                sb.append("  + ").append(name)
-                        .append("  ").append(regionToCoords(name)).append("\n");
-            }
-        }
-
-        if (!removed.isEmpty()) {
-            sb.append("Removed regions (").append(removed.size()).append("):\n");
-            for (String name : removed) {
-                sb.append("  - ").append(name)
-                        .append("  ").append(regionToCoords(name)).append("\n");
-            }
-        }
-
-        int totalChanged = modified.size() + added.size() + removed.size();
+        section(sb, "Modified regions", "~", c.modified());
+        section(sb, "Added regions", "+", c.added());
+        section(sb, "Removed regions", "-", c.removed());
         sb.append("-------------------------------------------\n");
-        sb.append(totalChanged).append(" region(s) changed, ")
-                .append(unchanged.size()).append(" unchanged.\n");
-
+        sb.append(c.total()).append(" region(s) changed, ").append(c.unchanged()).append(" unchanged.\n");
         return sb.toString();
     }
 
-    // Convenience: diff a commit against the current live world
-    public String diffWithCurrent(String worldPath, String commitId) {
-        File worldDir = new File(worldPath);
-        File ignisDir = new File(worldDir, ".ignis");
-        File snapshotsDir = new File(ignisDir, "snapshots");
-        File liveRegion = new File(worldDir, "region");
-        File snapRegion = new File(snapshotsDir, commitId + "/region");
-
-        if (!snapRegion.exists()) {
-            return "Error: snapshot for commit \"" + commitId + "\" does not exist.";
+    private void section(StringBuilder sb, String title, String mark, List<String> names) {
+        if (names.isEmpty()) return;
+        sb.append(title).append(" (").append(names.size()).append("):\n");
+        for (String name : names) {
+            sb.append("  ").append(mark).append(" ").append(name).append("  ").append(regionToCoords(name)).append("\n");
         }
-        if (!liveRegion.exists()) {
-            return "Error: live world region folder not found.";
-        }
-
-        File[] filesSnap = snapRegion.listFiles();
-        File[] filesLive = liveRegion.listFiles();
-
-        if (filesSnap == null) filesSnap = new File[0];
-        if (filesLive == null) filesLive = new File[0];
-
-        Map<String, String> mapSnap = new LinkedHashMap<>();
-        for (File f : filesSnap) {
-            if (f.getName().endsWith(".mca")) {
-                mapSnap.put(f.getName(), hashFile(f));
-            }
-        }
-
-        Map<String, String> mapLive = new LinkedHashMap<>();
-        for (File f : filesLive) {
-            if (f.getName().endsWith(".mca")) {
-                mapLive.put(f.getName(), hashFile(f));
-            }
-        }
-
-        List<String> added    = new ArrayList<>();
-        List<String> removed  = new ArrayList<>();
-        List<String> modified = new ArrayList<>();
-        List<String> unchanged = new ArrayList<>();
-
-        Set<String> allNames = new LinkedHashSet<>();
-        allNames.addAll(mapSnap.keySet());
-        allNames.addAll(mapLive.keySet());
-
-        for (String name : allNames) {
-            boolean inSnap = mapSnap.containsKey(name);
-            boolean inLive = mapLive.containsKey(name);
-            if (inSnap && inLive) {
-                if (mapSnap.get(name).equals(mapLive.get(name))) {
-                    unchanged.add(name);
-                } else {
-                    modified.add(name);
-                }
-            } else if (inSnap) {
-                // was in snapshot, not in live = removed from world since commit
-                removed.add(name);
-            } else {
-                // in live but not snapshot = added to world since commit
-                added.add(name);
-            }
-        }
-
-        StringBuilder sb = new StringBuilder();
-        sb.append("Ignis Diff: ").append(commitId).append(" -> current world\n");
-        sb.append("-------------------------------------------\n");
-
-        if (added.isEmpty() && removed.isEmpty() && modified.isEmpty()) {
-            sb.append("World is identical to commit \"").append(commitId).append("\".\n");
-            return sb.toString();
-        }
-
-        if (!modified.isEmpty()) {
-            sb.append("Modified regions (").append(modified.size()).append("):\n");
-            for (String name : modified) {
-                sb.append("  ~ ").append(name)
-                        .append("  ").append(regionToCoords(name)).append("\n");
-            }
-        }
-
-        if (!added.isEmpty()) {
-            sb.append("New regions since commit (").append(added.size()).append("):\n");
-            for (String name : added) {
-                sb.append("  + ").append(name)
-                        .append("  ").append(regionToCoords(name)).append("\n");
-            }
-        }
-
-        if (!removed.isEmpty()) {
-            sb.append("Regions deleted since commit (").append(removed.size()).append("):\n");
-            for (String name : removed) {
-                sb.append("  - ").append(name)
-                        .append("  ").append(regionToCoords(name)).append("\n");
-            }
-        }
-
-        int totalChanged = modified.size() + added.size() + removed.size();
-        sb.append("-------------------------------------------\n");
-        sb.append(totalChanged).append(" region(s) changed, ")
-                .append(unchanged.size()).append(" unchanged.\n");
-
-        return sb.toString();
     }
 }

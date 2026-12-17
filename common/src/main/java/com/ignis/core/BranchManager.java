@@ -1,148 +1,123 @@
 package com.ignis.core;
 
-import java.io.File;
-import java.io.FileWriter;
-import java.util.Scanner;
+import java.io.IOException;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 public class BranchManager {
 
-    public String createBranch(String worldPath, String branchName) {
+    private static final Pattern VALID_NAME = Pattern.compile("[A-Za-z0-9_-]{1,32}");
 
-        File ignisDir = new File(worldPath, ".ignis");
-        File branchesDir = new File(ignisDir, "branches");
-        File headFile = new File(ignisDir, "HEAD");
-        File newBranch = new File(branchesDir, branchName);
+    private static final String NAME_RULES = "Branch names can only use letters, numbers, - and _ (max 32 characters).";
 
-        if (newBranch.exists()) {
-            return "Branch already exists.";
+    /** Creates a branch pointing at a commit. Without fromRef it starts at the current branch's newest commit. */
+    public Result createBranch(String worldPath, String branchName, String fromRef) {
+        IgnisRepo repo = new IgnisRepo(worldPath);
+        if (!repo.exists()) return Result.failure(IgnisRepo.NOT_INITIALIZED);
+        if (!VALID_NAME.matcher(branchName).matches()) return Result.failure(NAME_RULES);
+        if (repo.branchExists(branchName)) return Result.failure("Branch \"" + branchName + "\" already exists.");
+
+        Commit start = null;
+        if (fromRef != null) {
+            CommitManager.Lookup found = new CommitManager().find(worldPath, fromRef);
+            if (found.commit() == null) return Result.failure(found.error());
+            start = found.commit();
+        } else {
+            start = repo.loadCommits().get(repo.branchHead(repo.currentBranch()));
         }
 
-        String currentBranch = "main";
-
         try {
-            Scanner scanner = new Scanner(headFile);
-            if (scanner.hasNextLine()) {
-                currentBranch = scanner.nextLine();
-            }
-            scanner.close();
-        } catch (Exception ignored) {}
-
-        File currentBranchFile = new File(branchesDir, currentBranch);
-
-        String currentCommit = "";
-
-        try {
-            Scanner scanner = new Scanner(currentBranchFile);
-            if (scanner.hasNextLine()) {
-                currentCommit = scanner.nextLine();
-            }
-            scanner.close();
-        } catch (Exception ignored) {}
-
-        try {
-            newBranch.createNewFile();
-
-            FileWriter writer = new FileWriter(newBranch);
-            writer.write(currentCommit);
-            writer.close();
-
-        } catch (Exception e) {
-            e.printStackTrace();
+            repo.setBranchHead(branchName, start == null ? "" : start.id());
+        } catch (IOException e) {
+            return Result.failure("Could not create the branch: " + e.getMessage());
         }
-
-        return "Branch created: " + branchName;
+        return Result.success("Created branch " + branchName + " at "
+                + (start == null ? "no commit yet" : start.label())
+                + ". You are still on " + repo.currentBranch() + " - use /ignis checkout " + branchName + " to switch.");
     }
 
+    /** Switches branch and loads that branch's newest commit into the world. */
+    public Result checkoutBranch(String worldPath, String branchName) {
+        IgnisRepo repo = new IgnisRepo(worldPath);
+        if (!repo.exists()) return Result.failure(IgnisRepo.NOT_INITIALIZED);
+        if (!VALID_NAME.matcher(branchName).matches() || !repo.branchExists(branchName)) {
+            return Result.failure("Branch \"" + branchName + "\" does not exist.");
+        }
+        if (repo.currentBranch().equals(branchName)) {
+            return Result.success("Already on branch " + branchName + ".");
+        }
 
-
-    public String checkoutBranch(String worldPath, String branchName) {
-
-        File ignisDir = new File(worldPath, ".ignis");
-        File branchesDir = new File(ignisDir, "branches");
-        File headFile = new File(ignisDir, "HEAD");
-        File branchFile = new File(branchesDir, branchName);
-
-        if (!branchFile.exists()) {
-            return "Branch \"" + branchName + "\" does not exist.";
+        String headId = repo.branchHead(branchName);
+        String restored = "This branch has no commits yet, so the world was left as it is.";
+        if (!headId.isEmpty()) {
+            Commit head = repo.loadCommits().get(headId);
+            if (head == null) {
+                return Result.failure("Branch \"" + branchName + "\" points to a commit that no longer exists.");
+            }
+            Result r = new RestoreManager().restoreSnapshot(worldPath, headId);
+            if (!r.ok()) return Result.failure("Checkout cancelled: " + r.message());
+            restored = "World restored to " + head.label() + ". Rejoin the world if some chunks look unchanged. "
+                    + "Your previous world state is kept in .ignis/backup until the next restore or checkout.";
         }
 
         try {
-            FileWriter writer = new FileWriter(headFile);
-            writer.write(branchName);
-            writer.close();
-        } catch (Exception e) {
-            e.printStackTrace();
+            repo.setCurrentBranch(branchName);
+        } catch (IOException e) {
+            return Result.failure("The world was restored but the branch could not be switched: " + e.getMessage());
         }
-
-        return "Switched to branch: " + branchName;
+        return Result.success("Switched to branch " + branchName + ". " + restored);
     }
 
-    public String listBranches(String worldPath) {
+    public Result listBranches(String worldPath) {
+        IgnisRepo repo = new IgnisRepo(worldPath);
+        if (!repo.exists()) return Result.failure(IgnisRepo.NOT_INITIALIZED);
+        List<String> names = repo.branchNames();
+        if (names.isEmpty()) return Result.success("No branches found.");
 
-        File ignisDir = new File(worldPath, ".ignis");
-        File branchesDir = new File(ignisDir, "branches");
-        File headFile = new File(ignisDir, "HEAD");
-
-        String currentBranch = "main";
-
-        try {
-            Scanner scanner = new Scanner(headFile);
-            if (scanner.hasNextLine()) {
-                currentBranch = scanner.nextLine();
-            }
-            scanner.close();
-        } catch (Exception ignored) {}
-
-        StringBuilder output = new StringBuilder();
-
-        File[] branches = branchesDir.listFiles();
-
-        if (branches == null || branches.length == 0) {
-            return "No branches found.";
+        String current = repo.currentBranch();
+        Map<String, Commit> commits = repo.loadCommits();
+        StringBuilder sb = new StringBuilder("Branches:\n");
+        for (String name : names) {
+            Commit head = commits.get(repo.branchHead(name));
+            sb.append(name.equals(current) ? "* " : "  ").append(name).append("  ->  ")
+                    .append(head == null ? "(no commits)" : head.label()).append("\n");
         }
-
-        for (File branch : branches) {
-
-            if (branch.getName().equals(currentBranch)) {
-                output.append("* ").append(branch.getName()).append("\n");
-            } else {
-                output.append("  ").append(branch.getName()).append("\n");
-            }
-        }
-
-        return output.toString();
+        return Result.success(sb.toString().stripTrailing());
     }
 
-
-
-    public String deleteBranch(String worldPath, String branchName) {
-
-        File ignisDir = new File(worldPath, ".ignis");
-        File branchesDir = new File(ignisDir, "branches");
-        File headFile = new File(ignisDir, "HEAD");
-
-        String currentBranch = "main";
-
-        try {
-            Scanner scanner = new Scanner(headFile);
-            if (scanner.hasNextLine()) {
-                currentBranch = scanner.nextLine();
-            }
-            scanner.close();
-        } catch (Exception ignored) {}
-
-        if (branchName.equals(currentBranch)) {
-            return "Cannot delete the currently checked out branch.";
+    /** Deletes a branch and the commits that exist only on it. Commits shared with other branches stay. */
+    public Result deleteBranch(String worldPath, String branchName) {
+        IgnisRepo repo = new IgnisRepo(worldPath);
+        if (!repo.exists()) return Result.failure(IgnisRepo.NOT_INITIALIZED);
+        if (!VALID_NAME.matcher(branchName).matches() || !repo.branchExists(branchName)) {
+            return Result.failure("Branch \"" + branchName + "\" does not exist.");
+        }
+        if (repo.currentBranch().equals(branchName)) {
+            return Result.failure("Cannot delete the branch you are on. Check out another branch first.");
         }
 
-        File branchFile = new File(branchesDir, branchName);
+        Map<String, Commit> all = repo.loadCommits();
+        CommitManager.BranchView view = CommitManager.branchView(all, repo.branchHead(branchName), branchName);
 
-        if (!branchFile.exists()) {
-            return "Branch does not exist.";
+        Set<String> needed = new HashSet<>();
+        for (String other : repo.branchNames()) {
+            if (!other.equals(branchName)) needed.addAll(CommitManager.ancestors(all, repo.branchHead(other)));
         }
+        List<Commit> removable = view.own().stream().filter(c -> !needed.contains(c.id())).toList();
 
-        branchFile.delete();
+        long freed = CommitManager.purge(repo, all, removable);
+        repo.branchFile(branchName).delete();
 
-        return "Branch deleted: " + branchName;
+        int kept = view.own().size() - removable.size();
+        return Result.success("Deleted branch " + branchName + ". Removed " + removable.size() + " commit(s), freed "
+                + SnapshotManager.formatSize(freed) + "."
+                + (kept > 0 ? " " + kept + " commit(s) stay because other branches build on them." : ""));
+    }
+
+    public List<String> listBranchNames(String worldPath) {
+        return new IgnisRepo(worldPath).branchNames();
     }
 }

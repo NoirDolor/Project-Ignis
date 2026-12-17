@@ -7,146 +7,99 @@ import java.nio.file.StandardCopyOption;
 
 public class RestoreManager {
 
-    public String restoreSnapshot(String worldPath, String commitId) {
+    /**
+     * Replaces the world's region files with a snapshot.
+     * Safe order: back up current files, stage the snapshot, swap, roll back on failure.
+     */
+    public Result restoreSnapshot(String worldPath, String commitId) {
+        IgnisRepo repo = new IgnisRepo(worldPath);
+        File regionDir = new File(worldPath, "region");
+        File snapshotRegionDir = new File(repo.snapshotDir(commitId), "region");
+        File backupDir = new File(repo.root, "backup/region");
+        File stagingDir = new File(repo.root, "staging/region");
 
-        File worldDir = new File(worldPath);
-        File regionDir = new File(worldDir, "region");
-
-        File snapshotRegionDir = new File(
-                worldDir,
-                ".ignis/snapshots/" + commitId + "/region"
-        );
-
-        File backupDir = new File(worldDir, ".ignis/backup/region");
-        File stagingDir = new File(worldDir, ".ignis/staging/region");
-
-        // Validating if snapshot exists
-        if (!snapshotRegionDir.exists()) {
-            return "Snapshot for commit does not exist.";
+        if (!snapshotRegionDir.isDirectory()) {
+            return Result.failure("Snapshot for commit " + commitId + " does not exist.");
+        }
+        if (!regionDir.isDirectory()) {
+            return Result.failure("World region folder not found.");
+        }
+        File[] snapshotFiles = snapshotRegionDir.listFiles(File::isFile);
+        if (snapshotFiles == null || snapshotFiles.length == 0) {
+            return Result.failure("Snapshot is empty or corrupted.");
         }
 
-        // Validating if region folder exists
-        if (!regionDir.exists()) {
-            return "World region folder not found.";
-        }
-
-        // Ensures backup + staging dirs exist
+        // Start from clean backup and staging folders
+        SnapshotManager.deleteRecursive(backupDir);
+        SnapshotManager.deleteRecursive(stagingDir);
         backupDir.mkdirs();
         stagingDir.mkdirs();
 
-        File[] oldStaging = stagingDir.listFiles();
-        if (oldStaging != null) {
-            for (File file : oldStaging) {
-                file.delete();
-            }
-        }
+        File[] currentFiles = regionDir.listFiles(File::isFile);
+        if (currentFiles == null) currentFiles = new File[0];
 
-        // =========================
-        //  BACKUP CURRENT
-        // =========================
-        File[] currentFiles = regionDir.listFiles();
-
-        if (currentFiles != null) {
+        // 1. Back up the current world
+        try {
             for (File file : currentFiles) {
-                try {
-                    File target = new File(backupDir, file.getName());
-
-                    Files.copy(file.toPath(), target.toPath(),
-                            StandardCopyOption.REPLACE_EXISTING);
-
-                } catch (IOException e) {
-                    e.printStackTrace();
-                    return "Backup failed. Restore aborted.";
-                }
-            }
-        }
-
-        // =========================
-        //  COPY SNAPSHOT → STAGING
-        // =========================
-        File[] snapshotFiles = snapshotRegionDir.listFiles();
-
-        if (snapshotFiles == null || snapshotFiles.length == 0) {
-            return "Snapshot is empty or corrupted.";
-        }
-
-        for (File file : snapshotFiles) {
-            try {
-                File target = new File(stagingDir, file.getName());
-
-                Files.copy(file.toPath(), target.toPath(),
+                Files.copy(file.toPath(), new File(backupDir, file.getName()).toPath(),
                         StandardCopyOption.REPLACE_EXISTING);
-
-            } catch (IOException e) {
-                e.printStackTrace();
-                return "Failed to prepare snapshot. Restore aborted.";
             }
+        } catch (IOException e) {
+            return Result.failure("Backup failed. Restore aborted.");
         }
 
-        // =========================
-        //  VALIDATE STAGING
-        // =========================
-        File[] stagedFiles = stagingDir.listFiles();
-
-        if (stagedFiles == null || stagedFiles.length == 0) {
-            return "Staging failed. No files copied.";
-        }
-
-        // =========================
-        //  SWAP (CRITICAL, might get COOKED)
-        // =========================
-
-        //  Delete current region
-        if (currentFiles != null) {
-            for (File file : currentFiles) {
-                if (!file.delete()) {
-                    return "Failed to clear current region. Restore aborted.";
-                }
-            }
-        }
-
-        //  Move staging → region
-        for (File file : stagedFiles) {
-            try {
-                File target = new File(regionDir, file.getName());
-
-                Files.move(file.toPath(), target.toPath(),
+        // 2. Copy the snapshot into staging
+        try {
+            for (File file : snapshotFiles) {
+                Files.copy(file.toPath(), new File(stagingDir, file.getName()).toPath(),
                         StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            SnapshotManager.deleteRecursive(stagingDir);
+            return Result.failure("Failed to prepare snapshot. Restore aborted.");
+        }
 
-            } catch (IOException e) {
-                e.printStackTrace();
+        // 3. Validate staging
+        File[] staged = stagingDir.listFiles(File::isFile);
+        if (staged == null || staged.length != snapshotFiles.length) {
+            SnapshotManager.deleteRecursive(stagingDir);
+            return Result.failure("Staging failed. Restore aborted.");
+        }
 
-                //  ROLLBACK TRIGGER
+        // 4. Swap
+        for (File file : currentFiles) {
+            if (!file.delete()) {
                 rollback(regionDir, backupDir);
-
-                return "Restore failed. Rolled back to previous state.";
+                return Result.failure("Failed to clear the current region files. Restored the previous state.");
             }
         }
+        try {
+            for (File file : staged) {
+                Files.move(file.toPath(), new File(regionDir, file.getName()).toPath(),
+                        StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            rollback(regionDir, backupDir);
+            return Result.failure("Restore failed. Rolled back to the previous state.");
+        }
 
-        return "World restored to commit: " + commitId;
+        SnapshotManager.deleteRecursive(stagingDir);
+        return Result.success("World restored to commit " + commitId + ".");
     }
 
     private void rollback(File regionDir, File backupDir) {
-
-        File[] currentFiles = regionDir.listFiles();
-
+        File[] currentFiles = regionDir.listFiles(File::isFile);
         if (currentFiles != null) {
             for (File file : currentFiles) {
                 file.delete();
             }
         }
-
-        // Restore from backup
-        File[] backupFiles = backupDir.listFiles();
-
+        File[] backupFiles = backupDir.listFiles(File::isFile);
         if (backupFiles != null) {
             for (File file : backupFiles) {
                 try {
-                    File target = new File(regionDir, file.getName());
-
-                    Files.copy(file.toPath(), target.toPath(),
+                    Files.copy(file.toPath(), new File(regionDir, file.getName()).toPath(),
                             StandardCopyOption.REPLACE_EXISTING);
-
                 } catch (IOException e) {
                     e.printStackTrace();
                 }
